@@ -23,6 +23,7 @@
  */
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cassert>
 #include <cctype>
 #include <condition_variable>
@@ -97,7 +98,7 @@ std::istream & operator>>(std::istream & is, Side & side)
     // Make static to avoid allocation for each invocation.
     // Make thread_local (which implies static, but making it explicit) for thread-safety.
     // Construct with n null characters to have an initial capacity to hold the max expected input without reallocation.
-    thread_local static std::string str{4, '\0'};
+    thread_local static std::string str(4, '\0');
     is >> str;
     if (str == "BUY")
     {
@@ -149,7 +150,7 @@ std::ostream & operator<<(std::ostream & os, TIF tif)
 
 std::istream & operator>>(std::istream & is, TIF & tif)
 {
-    thread_local static std::string str{3, '\0'};
+    thread_local static std::string str(3, '\0');
     is >> str;
     if (str == "GFD")
     {
@@ -162,6 +163,36 @@ std::istream & operator>>(std::istream & is, TIF & tif)
     else
     {
         tif = TIF::Invalid;
+    }
+    return is;
+}
+
+
+// Read a non-negative integer token strictly: every character must be a digit and the value must fit.
+// Sets failbit otherwise, so input like "-5" or "12abc" is rejected instead of wrapping or being split.
+std::istream & read_unsigned(std::istream & is, std::uint64_t & value)
+{
+    thread_local static std::string token(20, '\0');
+    if (not (is >> token))
+    {
+        return is;
+    }
+
+    bool const all_digits = std::all_of(token.begin(), token.end(),
+        [](unsigned char c) { return std::isdigit(c); });
+    if (not all_digits)
+    {
+        is.setstate(std::ios::failbit);
+        return is;
+    }
+
+    try
+    {
+        value = std::stoull(token);
+    }
+    catch (std::out_of_range const &)
+    {
+        is.setstate(std::ios::failbit);
     }
     return is;
 }
@@ -231,8 +262,10 @@ std::ostream & operator<<(std::ostream & os, Price price)
 std::istream & operator>>(std::istream & is, Price & price)
 {
     Price::value_type value{};
-    is >> value;
-    price.value(value);
+    if (read_unsigned(is, value))
+    {
+        price.value(value);
+    }
     return is;
 }
 
@@ -299,8 +332,10 @@ std::ostream & operator<<(std::ostream & os, Qty qty)
 std::istream & operator>>(std::istream & is, Qty & qty)
 {
     Qty::value_type value{};
-    is >> value;
-    qty.value(value);
+    if (read_unsigned(is, value))
+    {
+        qty.value(value);
+    }
     return is;
 }
 
@@ -764,6 +799,12 @@ public:
         }
     }
 
+    // Returns true if an order with this ID is resting in the book.
+    bool contains(OrderID const & order_id) const
+    {
+        return orders_by_id_.count(order_id) != 0;
+    }
+
     void cancel(OrderID const & order_id)
     {
         auto iter = orders_by_id_.find(order_id);
@@ -1143,6 +1184,14 @@ public:
     void handle_add(Side side, AddOrder_T const & msg)
     {
         trades_.clear();
+
+        // Reject an order whose ID is already resting in the book before it can match,
+        // otherwise it would trade under an ambiguous ID and then have its remainder dropped.
+        if (book_->contains(msg.order_id))
+        {
+            return;
+        }
+
         Qty const leaves_qty = book_->match(side, msg.order_id, msg.qty, msg.price, trades_);
         if (leaves_qty.is_zero())
         {
@@ -1180,6 +1229,14 @@ public:
     {
         // A modify may match if its price or side changed.
         trades_.clear();
+
+        // Only an order resting in the book can be modified. Check before matching so that
+        // an unknown order ID can never trade.
+        if (not book_->contains(msg.order_id))
+        {
+            return;
+        }
+
         Qty const leaves_qty = book_->match(msg.side, msg.order_id, msg.qty, msg.price, trades_);
         if (leaves_qty.is_zero())
         {
@@ -1231,14 +1288,23 @@ public:
         init_cmd_handlers();
     }
 
+    // Process one command per line. Each line is parsed from its own stream, so a malformed line
+    // cannot put the main input stream into a failed state or consume tokens from the next line.
     void run(std::istream & is)
     {
+        std::string line{};
         std::string cmd{};
-        while (is >> cmd)
+        while (std::getline(is, line))
         {
+            std::istringstream line_stream{line};
+            if (not (line_stream >> cmd))
+            {
+                continue; // Blank line.
+            }
+
             try
             {
-                handle(cmd, is);
+                handle(cmd, line_stream);
             }
             catch (std::exception const & error)
             {
@@ -1281,9 +1347,16 @@ protected:
         // Load each message type with input stream and dispatch it statically.
         Msg_T msg{};
         is >> msg;
-        if (msg.is_invalid())
+        if (is.fail() or msg.is_invalid())
         {
             throw std::invalid_argument{"Skipping invalid message"};
+        }
+
+        // Reject lines with extra tokens after the expected fields.
+        std::string extra{};
+        if (is >> extra)
+        {
+            throw std::invalid_argument{"Skipping message with unexpected trailing input: " + extra};
         }
         static_cast<Derived_T *>(this)->Derived_T::handle(msg);
     }
@@ -1384,18 +1457,32 @@ public:
         cond_var_.notify_one();
     }
 
-    void wait_and_pop(T & value)
+    // Mark the queue closed: no more values will be pushed. Wakes every waiting consumer.
+    void close()
+    {
+        std::unique_lock<decltype(mutex_)> lock{mutex_};
+        closed_ = true;
+        lock.unlock();
+        cond_var_.notify_all();
+    }
+
+    // Wait for a value and pop it. Returns false, without setting value, once the queue
+    // is closed and drained, so a consumer can loop on it without missing a wake-up.
+    bool wait_and_pop(T & value)
     {
         std::unique_lock<decltype(mutex_)> lock{mutex_};
         cond_var_.wait(lock,
             [this]()
             {
-                // TODO: need a done flag that producer can set so consumer can stop waiting when done too
-                //return not queue_.empty() or done; // must then check if empty/done when wait() returns though
-                return not queue_.empty();
+                return not queue_.empty() or closed_;
             });
-        value = queue_.front();
+        if (queue_.empty())
+        {
+            return false; // Closed and drained.
+        }
+        value = std::move(queue_.front());
         queue_.pop_front();
+        return true;
     }
 
     bool try_pop(T & value)
@@ -1405,7 +1492,7 @@ public:
         {
             return false;
         }
-        value = queue_.front();
+        value = std::move(queue_.front());
         queue_.pop_front();
         return true;
     }
@@ -1418,6 +1505,7 @@ public:
 
 private:
     container_type queue_;
+    bool closed_ = false;
     mutable std::mutex mutex_;
     std::condition_variable cond_var_;
 };
@@ -1517,7 +1605,7 @@ static const int __ = []() {
 
 namespace {
 void run_test(MatchingEnginePtr const & matching_engine) __attribute__((unused));
-void run_all_tests();
+int run_all_tests();
 }
 
 int
@@ -1525,7 +1613,12 @@ main(int argc, char * argv[])
 {
     if (argc > 1 and std::string{argv[1]} == "--run-tests")
     {
-        run_all_tests();
+        int const failures = run_all_tests();
+        if (failures != 0)
+        {
+            std::cout << failures << " test(s) failed" << std::endl;
+            return EXIT_FAILURE;
+        }
         return EXIT_SUCCESS;
     }
 
@@ -1535,29 +1628,20 @@ main(int argc, char * argv[])
     {
         // Run with multiple threads.
         auto task_queue = std::make_shared<TaskQueue>();
-        std::atomic<bool> is_producer_done{false};
         QueueingCommandProcessor cmd_processor{task_queue, matching_engine, std::cout};
         std::thread producer{
-            [&cmd_processor, &is_producer_done]()
+            [&cmd_processor, task_queue]()
             {
                 cmd_processor.run(std::cin);
-                is_producer_done.store(true);
+                task_queue->close(); // Lets the consumer finish once the queue drains.
             }};
 
         std::thread consumer{
-            [task_queue, &is_producer_done]()
+            [task_queue]()
             {
+                // Runs every task in order and returns once the producer closed the queue and it is empty.
                 Task task{};
-
-                // Execute tasks while producer is running.
-                while (not is_producer_done)
-                {
-                    task_queue->wait_and_pop(task);
-                    task();
-                }
-
-                // Execute remaining tasks after producer is done.
-                while (task_queue->try_pop(task))
+                while (task_queue->wait_and_pop(task))
                 {
                     task();
                 }
@@ -1647,31 +1731,54 @@ bool run_test_19();
 bool run_test_20();
 bool run_test_21();
 bool run_test_22();
+bool run_test_23();
+bool run_test_24();
+bool run_test_25();
+bool run_test_26();
+bool run_test_27();
+bool run_test_28();
+bool run_test_29();
+bool run_test_30();
+bool run_test_31();
+bool run_test_32();
 
-void run_all_tests()
+// Runs every test and returns the number that failed.
+int run_all_tests()
 {
-    run_test_1();
-    run_test_2();
-    run_test_3();
-    run_test_4();
-    run_test_5();
-    run_test_6();
-    run_test_7();
-    run_test_8();
-    run_test_9();
-    run_test_10();
-    run_test_11();
-    run_test_12();
-    run_test_13();
-    run_test_14();
-    run_test_15();
-    run_test_16();
-    run_test_17();
-    run_test_18();
-    run_test_19();
-    run_test_20();
-    run_test_21();
-    run_test_22();
+    int failures = 0;
+    failures += not run_test_1();
+    failures += not run_test_2();
+    failures += not run_test_3();
+    failures += not run_test_4();
+    failures += not run_test_5();
+    failures += not run_test_6();
+    failures += not run_test_7();
+    failures += not run_test_8();
+    failures += not run_test_9();
+    failures += not run_test_10();
+    failures += not run_test_11();
+    failures += not run_test_12();
+    failures += not run_test_13();
+    failures += not run_test_14();
+    failures += not run_test_15();
+    failures += not run_test_16();
+    failures += not run_test_17();
+    failures += not run_test_18();
+    failures += not run_test_19();
+    failures += not run_test_20();
+    failures += not run_test_21();
+    failures += not run_test_22();
+    failures += not run_test_23();
+    failures += not run_test_24();
+    failures += not run_test_25();
+    failures += not run_test_26();
+    failures += not run_test_27();
+    failures += not run_test_28();
+    failures += not run_test_29();
+    failures += not run_test_30();
+    failures += not run_test_31();
+    failures += not run_test_32();
+    return failures;
 }
 
 bool run_test(std::string const & test_name, std::string const & input, std::string const & expected_output)
@@ -2009,7 +2116,9 @@ R"raw(BUY GFD a 5 order1
 BUY GFD 900 b order1
 PRINT
 )raw",
-R"raw()raw");
+R"raw(SELL:
+BUY:
+)raw");
 }
 
 
@@ -2051,6 +2160,171 @@ SELL:
 BUY:
 1000 5
 )raw");
+}
+
+
+bool run_test_23()
+{
+    return run_test("Regression: MODIFY of unknown order ID must not trade",
+R"raw(SELL GFD 100 10 s1
+MODIFY ghost BUY 100 5
+PRINT
+)raw",
+R"raw(SELL:
+100 10
+BUY:
+)raw");
+}
+
+bool run_test_24()
+{
+    return run_test("Regression: duplicate order ID is rejected before matching",
+R"raw(BUY GFD 100 10 a
+SELL GFD 200 5 s
+BUY GFD 200 8 a
+PRINT
+)raw",
+R"raw(SELL:
+200 5
+BUY:
+100 10
+)raw");
+}
+
+bool run_test_25()
+{
+    return run_test("Regression: duplicate order ID on the opposite side is rejected",
+R"raw(SELL GFD 100 10 a
+BUY GFD 100 10 a
+PRINT
+)raw",
+R"raw(SELL:
+100 10
+BUY:
+)raw");
+}
+
+bool run_test_26()
+{
+    return run_test("Regression: malformed number skips only that line",
+R"raw(BUY GFD abc 10 x
+BUY GFD 100 10 y
+PRINT
+)raw",
+R"raw(SELL:
+BUY:
+100 10
+)raw");
+}
+
+bool run_test_27()
+{
+    return run_test("Regression: missing field does not consume the next line",
+R"raw(CANCEL
+BUY GFD 100 10 y
+MODIFY y BUY
+PRINT
+)raw",
+R"raw(SELL:
+BUY:
+100 10
+)raw");
+}
+
+bool run_test_28()
+{
+    return run_test("Regression: trailing tokens reject the line",
+R"raw(BUY GFD 100 10 x extra
+PRINT extra
+PRINT
+)raw",
+R"raw(SELL:
+BUY:
+)raw");
+}
+
+bool run_test_29()
+{
+    return run_test("Regression: negative price and qty are rejected",
+R"raw(BUY GFD -5 10 x
+BUY GFD 100 -1 z
+SELL GFD 999999 1 s
+MODIFY s SELL -1 1
+PRINT
+)raw",
+R"raw(SELL:
+999999 1
+BUY:
+)raw");
+}
+
+bool run_test_30()
+{
+    return run_test("Regression: non-numeric suffix and overflow are rejected",
+R"raw(BUY GFD 100abc 10 x
+BUY GFD 18446744073709551616 10 y
+BUY GFD 18446744073709551615 10 z
+PRINT
+)raw",
+R"raw(SELL:
+BUY:
+18446744073709551615 10
+)raw");
+}
+
+bool run_test_31()
+{
+    return run_test("Regression: blank lines are ignored",
+R"raw(
+BUY GFD 100 10 x
+
+   
+PRINT
+)raw",
+R"raw(SELL:
+BUY:
+100 10
+)raw");
+}
+
+bool run_test_32()
+{
+    // Regression: the consumer must exit once the producer closes the queue, both when the consumer is
+    // already waiting on an empty queue and when tasks are still queued. join() hangs if it does not.
+    char const * const test_name = "Regression: closing the task queue wakes and stops the consumer";
+    TaskQueue queue{};
+    int executed = 0;
+    std::thread consumer{
+        [&queue, &executed]()
+        {
+            Task task{};
+            while (queue.wait_and_pop(task))
+            {
+                task();
+                ++executed;
+            }
+        }};
+
+    // Give the consumer time to block on the empty queue first.
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    queue.push([]() {});
+    queue.push([]() {});
+    queue.close();
+    consumer.join();
+
+    // Closing a queue nobody waits on must also leave it drained.
+    TaskQueue empty_queue{};
+    empty_queue.close();
+    Task task{};
+    bool const empty_pop = empty_queue.wait_and_pop(task);
+
+    if (executed == 2 and not empty_pop)
+    {
+        std::cout << "OK: " << test_name << std::endl;
+        return true;
+    }
+    std::cout << "FAIL: " << test_name << " (executed " << executed << " of 2 tasks)" << std::endl;
+    return false;
 }
 
 }
